@@ -236,6 +236,14 @@ Cargo stores project builds and shared dependencies under
 automatically removes old builds there. The `registry/`, `git/` and `bin/`
 directories stay in `CARGO_HOME`.
 
+On Windows, putting the cache on a different volume requires a copy of the
+final outputs. On the first fresh build Cargo compares the files byte for
+byte. When both volumes support Windows change journals, it records the
+verified file identities and update sequence numbers in the unit's fingerprint
+directory. Later builds can skip reading the outputs if both versions still
+match. Missing or unusable records fall back to comparing the files. Cargo
+does not enable or configure volume journals.
+
 You can also change the cleanup defaults.
 
 ```toml

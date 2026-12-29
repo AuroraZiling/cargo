@@ -56,6 +56,8 @@ mod unit;
 pub mod unit_dependencies;
 pub mod unit_graph;
 pub mod unused_deps;
+#[cfg(windows)]
+mod windows_copy;
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -873,6 +875,9 @@ fn link_targets(
     let bcx = build_runner.bcx;
     let outputs = build_runner.outputs(unit)?;
     let export_dir = build_runner.files().export_dir();
+    #[cfg(windows)]
+    let copy_records = (fresh && outputs.iter().any(|output| output.hardlink.is_some()))
+        .then(|| build_runner.files().fingerprint_dir(unit));
     let package_id = unit.pkg.package_id();
     let manifest_path = PathBuf::from(unit.pkg.manifest_path());
     let profile = unit.profile.clone();
@@ -909,7 +914,9 @@ fn link_targets(
             };
             destinations.push(dst.clone());
             let reuse = cfg_select! {
-                windows => fresh && is_current_cross_volume_copy(src, dst).unwrap_or(false),
+                windows => copy_records.as_ref().is_some_and(|dir| {
+                    is_current_cross_volume_copy(src, dst, dir).unwrap_or(false)
+                }),
                 _ => false,
             };
             if reuse {
@@ -969,12 +976,14 @@ fn link_targets(
 /// Across volumes a previous copy can never pass the hard-link identity
 /// check. Freshness applies to the cached unit, not to the final filename:
 /// another feature set may have replaced it, even with the same size and
-/// timestamp. Compare the bytes before leaving that file in place.
+/// timestamp. Compare the bytes unless both file versions are known.
 #[cfg(windows)]
-fn is_current_cross_volume_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
+fn is_current_cross_volume_copy(src: &Path, dst: &Path, dir: &Path) -> std::io::Result<bool> {
     use std::io::Read;
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
 
     if shared_storage::is_same_filesystem(src, dst)? {
         return Ok(false);
@@ -986,12 +995,13 @@ fn is_current_cross_volume_copy(src: &Path, dst: &Path) -> std::io::Result<bool>
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    let mut source = options.open(src)?;
-    let mut copy = options.open(dst)?;
+    let source = options.open(src)?;
+    let copy = options.open(dst)?;
     let a = source.metadata()?;
     let b = copy.metadata()?;
     if !a.is_file()
         || !b.is_file()
+        || (a.file_attributes() | b.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || a.len() != b.len()
         || a.modified()? != b.modified()?
         || a.permissions() != b.permissions()
@@ -999,17 +1009,27 @@ fn is_current_cross_volume_copy(src: &Path, dst: &Path) -> std::io::Result<bool>
         return Ok(false);
     }
 
+    let comparison = windows_copy::Comparison::new(dir, src, dst, &source, &copy);
+    if comparison.as_ref().is_some_and(|pair| pair.matches()) {
+        debug!("verified by Windows change journal: {}", dst.display());
+        return Ok(true);
+    }
+
+    debug!("comparing output bytes: {}", dst.display());
     let mut remaining = a.len();
     let mut left = vec![0; 256 * 1024];
     let mut right = vec![0; left.len()];
     while remaining > 0 {
         let n = remaining.min(left.len() as u64) as usize;
-        source.read_exact(&mut left[..n])?;
-        copy.read_exact(&mut right[..n])?;
+        (&source).read_exact(&mut left[..n])?;
+        (&copy).read_exact(&mut right[..n])?;
         if left[..n] != right[..n] {
             return Ok(false);
         }
         remaining -= n as u64;
+    }
+    if let Some(pair) = comparison {
+        let _ = pair.remember();
     }
     Ok(true)
 }
